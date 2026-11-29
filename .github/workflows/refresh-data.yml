@@ -1,0 +1,88 @@
+name: 데이터 갱신 (매일)
+
+# 열린국회 데이터를 매일 새로 구워(gen:data) server/assets 에 커밋하고 배포를 건다.
+# 배포(deploy.yml)는 베이크된 데이터만 쓰므로, 이 워크플로가 없으면 데이터가
+# 마지막 수동 커밋 시점에 멈춘다(2026-09-04 ~ 11-29 사이 실제로 멈춰 있었음).
+#
+# - 러너: 홈서버(self-hosted, ebs). 열린국회 API 를 국내 IP 에서 호출하고,
+#   배포 러너와 같은 Node/pnpm 환경을 그대로 쓴다.
+# - GITHUB_TOKEN 으로 한 push 는 다른 워크플로를 깨우지 않는다 →
+#   push 뒤 deploy.yml 을 workflow_dispatch 로 직접 실행한다.
+# - gen-*.mjs 는 API 실패 시 exit 0 으로 끝나는 것이 많다 → check-data 가
+#   통과해야만 커밋한다(옛 데이터·부분 응답 배포 방지).
+on:
+  schedule:
+    - cron: "0 20 * * *" # 매일 05:00 KST (UTC 20:00)
+  workflow_dispatch: {} # 수동 갱신 버튼
+
+concurrency:
+  group: refresh-data
+  cancel-in-progress: false
+
+permissions:
+  contents: write # 데이터 커밋 push
+  actions: write # deploy.yml 실행
+
+jobs:
+  refresh:
+    runs-on: [self-hosted, ebs]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+
+      - name: 의존성 설치
+        run: pnpm install --frozen-lockfile
+
+      - name: 데이터 생성 (gen:data)
+        env:
+          API_KEY: ${{ secrets.API_KEY }}
+          KAKAO_REST_KEY: ${{ secrets.KAKAO_REST_KEY }}
+        run: pnpm gen:data
+
+      - name: 데이터 검증 (실패 시 커밋·배포 안 함)
+        run: node scripts/check-data.mjs
+
+      - name: 커밋 & push (변경 있을 때만)
+        id: commit
+        run: |
+          set -euo pipefail
+          git add server/assets public/m
+          if git diff --cached --quiet; then
+            echo "변경 없음 — 커밋 생략"
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "data: $(TZ=Asia/Seoul date +%-m/%-d) 스냅샷 자동 재생성"
+          # 생성 중 main 이 움직였으면 그 위로 얹는다(데이터 파일만 건드려 충돌 가능성 낮음).
+          git pull --rebase origin main
+          git push origin HEAD:main
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+
+      - name: 배포 실행
+        if: steps.commit.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        # 러너에 gh CLI 가 없을 수 있어 REST API 를 직접 호출한다.
+        run: |
+          curl -fsS --max-time 20 -X POST \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/actions/workflows/deploy.yml/dispatches" \
+            -d '{"ref":"main"}'
+
+      - name: 실패 알림 (텔레그램)
+        if: failure()
+        env:
+          TG_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TG_CHAT: ${{ secrets.TELEGRAM_CHAT_ID }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          [ -n "$TG_TOKEN" ] && [ -n "$TG_CHAT" ] || exit 0
+          curl -fsS --max-time 10 "https://api.telegram.org/bot${TG_TOKEN}/sendMessage" \
+            --data-urlencode "chat_id=${TG_CHAT}" \
+            --data-urlencode "text=❌ 데이터 갱신 실패 — 어제 데이터로 계속 서빙 중
+          ${RUN_URL}" >/dev/null
